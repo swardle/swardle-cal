@@ -1,4 +1,4 @@
-// Renders Topbar (with 1-click YVR/SFO/Tokyo pills), Subbar, and Month/Week/Day/List views.
+// Renders Topbar (with 1-click YVR/SFO/Tokyo pills), Subbar, Month/Week/Day/List views, and Undo Toast.
 
 import { ICONS, escapeHtml, renderFlagStamp } from './icons.js';
 import {
@@ -12,6 +12,7 @@ import {
   formatOffsetLabel,
   formatShortTzLabel,
   formatTime12,
+  formatTime24,
   formatWeekRangeHeading,
   formatWeekdayMonthDay,
   getHourInTz,
@@ -21,6 +22,7 @@ import {
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 const DOW_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const VIEWS = ['month', 'week', 'day', 'list'];
+const WEEK_HOUR_PX = 44;
 
 function getEventAllDaySpan(event) {
   const startKey = event.startDate || formatDateKey(new Date(event.start), event.timezone);
@@ -28,8 +30,29 @@ function getEventAllDaySpan(event) {
   return { startKey, endKey: endKey >= startKey ? endKey : startKey };
 }
 
+function formatTimeRange12(ev, tz) {
+  const start = new Date(ev.start);
+  const startStr = formatTime12(start, tz);
+  if (!ev.end) return startStr;
+  const end = new Date(ev.end);
+  if (Number.isNaN(end.getTime()) || end.getTime() <= start.getTime()) return startStr;
+  return `${startStr} – ${formatTime12(end, tz)}`;
+}
+
+function getViewedReferenceDate(state) {
+  const key = state.view === 'month' ? `${state.anchorKey.slice(0, 7)}-15` : state.anchorKey;
+  const d = parseDateKeyUTC(key);
+  d.setUTCHours(12, 0, 0, 0);
+  return d;
+}
+
 export function renderTopbar(state) {
-  const now = new Date();
+  const refDate = getViewedReferenceDate(state);
+  const refMonthLabel = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'UTC',
+    month: 'short',
+    year: 'numeric',
+  }).format(refDate);
   const zoneKeys = Object.keys(state.zones);
   const activeCalName = state.mode === 'google'
     ? (state.selectedCalendar?.summary || 'Google Calendar')
@@ -42,7 +65,7 @@ export function renderTopbar(state) {
     .map((tz) => {
       const z = state.zones[tz];
       const active = tz === state.viewingTz;
-      const offset = formatOffsetLabel(now, tz);
+      const offset = formatOffsetLabel(refDate, tz);
       return `
         <button
           type="button"
@@ -50,7 +73,7 @@ export function renderTopbar(state) {
           style="--zone-color:${escapeHtml(z.color)}"
           data-action="select-tz"
           data-tz="${escapeHtml(tz)}"
-          title="View calendar in ${escapeHtml(z.fullName || z.name)} (${escapeHtml(offset)})"
+          title="View calendar in ${escapeHtml(z.fullName || z.name)} (${escapeHtml(offset)} in ${escapeHtml(refMonthLabel)})"
         >
           ${renderFlagStamp(z, true)}
           <span>${escapeHtml(z.name)}</span>
@@ -202,7 +225,7 @@ export function renderSubbar(state, weekStartKey, weekEndKey) {
         <div class="tz-clock-chip" title="Current live time in selected timezone">
           ${ICONS.clock}
           <span>Now in ${escapeHtml(activeZone?.name || state.viewingTz)}:</span>
-          <strong>${escapeHtml(nowStr)} ${escapeHtml(tzAbbr)}</strong>
+          <strong id="liveClockValue">${escapeHtml(nowStr)} ${escapeHtml(tzAbbr)}</strong>
         </div>
         <div class="viewswitch">
           ${VIEWS.map((v) => `
@@ -214,6 +237,26 @@ export function renderSubbar(state, weekStartKey, weekEndKey) {
       </div>
     </div>
   `;
+}
+
+/**
+ * Greedy lane packing for a week's spanning bars so non-overlapping stays share the same row.
+ */
+export function packWeekBarLanes(rawSegments) {
+  const sorted = [...rawSegments].sort(
+    (a, b) => a.startCol - b.startCol || (b.endCol - b.startCol) - (a.endCol - a.startCol),
+  );
+  const laneEndCols = [];
+  return sorted.map((seg) => {
+    let lane = laneEndCols.findIndex((lastEnd) => lastEnd < seg.startCol);
+    if (lane === -1) {
+      lane = laneEndCols.length;
+      laneEndCols.push(seg.endCol);
+    } else {
+      laneEndCols[lane] = seg.endCol;
+    }
+    return { ...seg, lane };
+  });
 }
 
 export function renderMonthView(state) {
@@ -250,11 +293,11 @@ export function renderMonthView(state) {
     list.sort((a, b) => new Date(a.start) - new Date(b.start));
   }
 
-  // Compute spanning bar segments per week and lane counts per day
+  // Compute spanning bar segments per week and pack non-overlapping bars into shared lanes
   const weekSegments = weeks.map((week) => {
     const wStart = week[0].key;
     const wEnd = week[6].key;
-    const segs = [];
+    const raw = [];
     for (const bar of multiDayBars) {
       if (bar.endKey < wStart || bar.startKey > wEnd) continue;
       const clampedStart = bar.startKey < wStart ? wStart : bar.startKey;
@@ -262,18 +305,18 @@ export function renderMonthView(state) {
       const startCol = week.findIndex((c) => c.key === clampedStart);
       const endCol = week.findIndex((c) => c.key === clampedEnd);
       if (startCol !== -1 && endCol !== -1) {
-        segs.push({ event: bar.event, startCol, endCol });
+        raw.push({ event: bar.event, startCol, endCol });
       }
     }
-    return segs;
+    return packWeekBarLanes(raw);
   });
 
   const barCountByDay = {};
   weekSegments.forEach((segs, wIdx) => {
-    segs.forEach((seg, laneIdx) => {
+    segs.forEach((seg) => {
       for (let col = seg.startCol; col <= seg.endCol; col++) {
         const key = weeks[wIdx][col].key;
-        barCountByDay[key] = Math.max(barCountByDay[key] || 0, laneIdx + 1);
+        barCountByDay[key] = Math.max(barCountByDay[key] || 0, seg.lane + 1);
       }
     });
   });
@@ -333,7 +376,7 @@ export function renderMonthView(state) {
 
   const barsHtml = weekSegments
     .flatMap((segs, wIdx) =>
-      segs.map((seg, laneIdx) => {
+      segs.map((seg) => {
         const z = state.zones[seg.event.timezone];
         const bg = z?.color || '#249A66';
         return `
@@ -341,7 +384,7 @@ export function renderMonthView(state) {
             class="month-bar"
             data-event-id="${escapeHtml(seg.event.id)}"
             data-is-bar="1"
-            style="grid-row:${wIdx + 2};grid-column:${seg.startCol + 1} / ${seg.endCol + 2};margin-top:${24 + 18 * laneIdx}px;background:${escapeHtml(bg)}"
+            style="grid-row:${wIdx + 2};grid-column:${seg.startCol + 1} / ${seg.endCol + 2};margin-top:${24 + 18 * seg.lane}px;background:${escapeHtml(bg)}"
             title="${escapeHtml(seg.event.title)}"
           >
             ${escapeHtml(seg.event.title)}
@@ -363,71 +406,152 @@ export function renderMonthView(state) {
   `;
 }
 
+/**
+ * Compute side-by-side column positions and real duration pixel heights for a day's timed events.
+ */
+export function layoutWeekDayEvents(dayKey, events, viewingTz) {
+  const items = [];
+  for (const ev of events) {
+    if (ev.allDay) continue;
+    const start = new Date(ev.start);
+    const end = ev.end ? new Date(ev.end) : new Date(start.getTime() + 3600000);
+    const startKey = formatDateKey(start, viewingTz);
+    const endKey = formatDateKey(end, viewingTz);
+    if (dayKey < startKey || dayKey > endKey) continue;
+
+    // Exclude events whose end lands cleanly on 00:00 of the next day
+    if (dayKey === endKey && dayKey > startKey) {
+      const endHHMM = formatTime24(end, viewingTz);
+      if (endHHMM === '00:00') continue;
+    }
+
+    let startMin = 0;
+    if (dayKey === startKey) {
+      const [h, m] = formatTime24(start, viewingTz).split(':').map(Number);
+      startMin = h * 60 + m;
+    }
+
+    let endMin = 1440;
+    if (dayKey === endKey) {
+      const [h, m] = formatTime24(end, viewingTz).split(':').map(Number);
+      endMin = h * 60 + m;
+      if (endMin <= startMin) endMin = Math.min(1440, startMin + 60);
+    }
+
+    const visualEnd = Math.min(1440, Math.max(startMin + 30, endMin));
+    items.push({ ev, startMin, endMin, visualEnd, col: 0, colCount: 1 });
+  }
+
+  items.sort((a, b) => a.startMin - b.startMin || (b.visualEnd - b.startMin) - (a.visualEnd - a.startMin));
+
+  // Partition into overlapping clusters and assign columns greedily within each cluster
+  let cluster = [];
+  let clusterMaxEnd = -1;
+
+  const finalizeCluster = (group) => {
+    if (!group.length) return;
+    const colEnds = [];
+    for (const item of group) {
+      let col = colEnds.findIndex((e) => e <= item.startMin);
+      if (col === -1) {
+        col = colEnds.length;
+        colEnds.push(item.visualEnd);
+      } else {
+        colEnds[col] = item.visualEnd;
+      }
+      item.col = col;
+    }
+    const count = colEnds.length;
+    for (const item of group) item.colCount = count;
+  };
+
+  for (const item of items) {
+    if (cluster.length > 0 && item.startMin >= clusterMaxEnd) {
+      finalizeCluster(cluster);
+      cluster = [];
+      clusterMaxEnd = -1;
+    }
+    cluster.push(item);
+    clusterMaxEnd = Math.max(clusterMaxEnd, item.visualEnd);
+  }
+  finalizeCluster(cluster);
+
+  return items;
+}
+
 export function renderWeekView(state, weekStartKey) {
   const todayKey = formatDateKey(new Date(), state.viewingTz);
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStartKey, i));
-  const daySet = new Set(days);
 
-  const timedMap = new Map();
   const allDayMap = new Map();
-
   for (const ev of state.events) {
-    if (ev.allDay) {
-      const { startKey, endKey } = getEventAllDaySpan(ev);
-      for (const d of days) {
-        if (d >= startKey && d <= endKey) {
-          if (!allDayMap.has(d)) allDayMap.set(d, []);
-          allDayMap.get(d).push(ev);
-        }
+    if (!ev.allDay) continue;
+    const { startKey, endKey } = getEventAllDaySpan(ev);
+    for (const d of days) {
+      if (d >= startKey && d <= endKey) {
+        if (!allDayMap.has(d)) allDayMap.set(d, []);
+        allDayMap.get(d).push(ev);
       }
-    } else {
-      const start = new Date(ev.start);
-      const d = formatDateKey(start, state.viewingTz);
-      if (!daySet.has(d)) continue;
-      const key = `${d}|${getHourInTz(start, state.viewingTz)}`;
-      if (!timedMap.has(key)) timedMap.set(key, []);
-      timedMap.get(key).push(ev);
     }
   }
-
   const hasAllDay = allDayMap.size > 0;
 
   return `
-    <div class="week-grid">
+    <div class="week-grid" id="weekGrid">
       <div class="week-grid-inner">
-        <div class="corner"></div>
-        ${days.map((d) => {
-          const dt = parseDateKeyUTC(d);
-          return `<div class="dow${d === todayKey ? ' today' : ''}">${DOW_SHORT[dt.getUTCDay()]} ${dt.getUTCDate()}</div>`;
-        }).join('')}
+        <div class="week-header-row">
+          <div class="corner"></div>
+          ${days.map((d) => {
+            const dt = parseDateKeyUTC(d);
+            return `<div class="dow${d === todayKey ? ' today' : ''}">${DOW_SHORT[dt.getUTCDay()]} ${dt.getUTCDate()}</div>`;
+          }).join('')}
+        </div>
 
         ${hasAllDay ? `
-          <div class="hourlabel">All day</div>
-          ${days.map((d) => `
-            <div class="slot allday" data-action="slot-click" data-date="${d}" data-hour="9" data-allday="1">
-              ${(allDayMap.get(d) || []).map((ev) => {
-                const color = state.zones[ev.timezone]?.color || '#249A66';
-                return `<div class="ev" style="background:${escapeHtml(color)}" data-event-id="${escapeHtml(ev.id)}" title="${escapeHtml(ev.title)}">${escapeHtml(ev.title)}</div>`;
-              }).join('')}
-            </div>
-          `).join('')}
-        ` : ''}
-
-        ${HOURS.map((h) => `
-          <div class="hourlabel">${formatHourLabel(h)}</div>
-          ${days.map((d) => {
-            const list = timedMap.get(`${d}|${h}`) || [];
-            return `
-              <div class="slot" data-action="slot-click" data-date="${d}" data-hour="${h}" data-allday="0">
-                ${list.map((ev) => {
-                  const color = state.zones[ev.timezone]?.color || '#3D7EDB';
-                  const t = formatTime12(new Date(ev.start), state.viewingTz);
-                  return `<div class="ev" style="background:${escapeHtml(color)}" data-event-id="${escapeHtml(ev.id)}" title="${escapeHtml(ev.title)} (${escapeHtml(t)})">${escapeHtml(ev.title)}</div>`;
+          <div class="week-allday-row">
+            <div class="hourlabel">All day</div>
+            ${days.map((d) => `
+              <div class="slot allday" data-action="slot-click" data-date="${d}" data-hour="9" data-allday="1">
+                ${(allDayMap.get(d) || []).map((ev) => {
+                  const color = state.zones[ev.timezone]?.color || '#249A66';
+                  return `<div class="ev" style="background:${escapeHtml(color)}" data-event-id="${escapeHtml(ev.id)}" title="${escapeHtml(ev.title)}">${escapeHtml(ev.title)}</div>`;
                 }).join('')}
               </div>
-            `;
+            `).join('')}
+          </div>
+        ` : ''}
+
+        <div class="week-body-grid">
+          <div class="week-hours-col">
+            ${HOURS.map((h) => `<div class="hourlabel">${formatHourLabel(h)}</div>`).join('')}
+          </div>
+          ${days.map((d) => {
+            const positioned = layoutWeekDayEvents(d, state.events, state.viewingTz);
+            const slotsHtml = HOURS.map(
+              (h) => `<div class="slot" data-action="slot-click" data-date="${d}" data-hour="${h}" data-allday="0"></div>`,
+            ).join('');
+            const eventsHtml = positioned.map(({ ev, startMin, endMin, col, colCount }) => {
+              const color = state.zones[ev.timezone]?.color || '#3D7EDB';
+              const topPx = (startMin / 60) * WEEK_HOUR_PX;
+              const heightPx = Math.max(24, ((endMin - startMin) / 60) * WEEK_HOUR_PX - 2);
+              const leftPct = (col / colCount) * 100;
+              const widthPct = 100 / colCount;
+              const timeRange = formatTimeRange12(ev, state.viewingTz);
+              return `
+                <div
+                  class="week-ev"
+                  data-event-id="${escapeHtml(ev.id)}"
+                  style="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct.toFixed(2)}% + 2px);width:calc(${widthPct.toFixed(2)}% - 4px);background:${escapeHtml(color)}"
+                  title="${escapeHtml(ev.title)} (${escapeHtml(timeRange)})"
+                >
+                  <span class="wev-title">${escapeHtml(ev.title)}</span>
+                  ${heightPx >= 36 ? `<span class="wev-time">${escapeHtml(timeRange)}</span>` : ''}
+                </div>
+              `;
+            }).join('');
+            return `<div class="week-day-col">${slotsHtml}${eventsHtml}</div>`;
           }).join('')}
-        `).join('')}
+        </div>
       </div>
     </div>
   `;
@@ -461,7 +585,7 @@ export function renderDayView(state) {
     const viewName = state.zones[state.viewingTz]?.shortName || state.viewingTz;
     const sub = ev.allDay
       ? `All day${ev.location ? ` · ${ev.location}` : ''}`
-      : `${formatTime12(start, state.viewingTz)} ${viewName}${!sameTz ? ` · ${formatTime12(start, ev.timezone)} ${formatShortTzLabel(start, ev.timezone)}` : ''}${ev.location ? ` · ${ev.location}` : ''}`;
+      : `${formatTimeRange12(ev, state.viewingTz)} ${viewName}${!sameTz ? ` · ${formatTimeRange12(ev, ev.timezone)} ${formatShortTzLabel(start, ev.timezone)}` : ''}${ev.location ? ` · ${ev.location}` : ''}`;
 
     return `
       <div class="ev-block" style="border-left-color:${escapeHtml(z?.color || '#3D7EDB')}" data-event-id="${escapeHtml(ev.id)}">
@@ -475,7 +599,7 @@ export function renderDayView(state) {
   };
 
   return `
-    <div class="day-hourly">
+    <div class="day-hourly" id="dayHourly">
       ${allDay.length > 0 ? `
         <div class="hourrow">
           <div class="hourlabel">All day</div>
@@ -485,7 +609,7 @@ export function renderDayView(state) {
         </div>
       ` : ''}
       ${HOURS.map((h) => `
-        <div class="hourrow">
+        <div class="hourrow" data-hour-row="${h}">
           <div class="hourlabel">${formatHourLabel(h)}</div>
           <div class="hourbody" data-action="slot-click" data-date="${dayKey}" data-hour="${h}" data-allday="0">
             ${(byHour.get(h) || []).map(renderBlock).join('')}
@@ -547,10 +671,11 @@ export function renderListView(state, weekStartKey, weekEndKey) {
               const start = new Date(ev.start);
               const sameTz = ev.timezone === state.viewingTz;
               const callout = dayShiftMessage(ev, state.viewingTz, state.zones);
+              const isConfirming = state.confirmDeleteId === ev.id;
 
               const primaryTime = ev.allDay
                 ? 'All day'
-                : `${escapeHtml(formatTime12(start, ev.timezone))}${!sameTz ? `<span class="zn">${escapeHtml(formatShortTzLabel(start, ev.timezone))}</span>` : ''}`;
+                : `${escapeHtml(formatTimeRange12(ev, ev.timezone))}${!sameTz ? `<span class="zn">${escapeHtml(formatShortTzLabel(start, ev.timezone))}</span>` : ''}`;
 
               const secondaryTime = ev.allDay
                 ? (() => {
@@ -559,7 +684,7 @@ export function renderListView(state, weekStartKey, weekEndKey) {
                   })()
                 : sameTz
                   ? `same as viewing (${escapeHtml(viewShort)})`
-                  : `${escapeHtml(formatTime12(start, state.viewingTz))} in ${escapeHtml(viewShort)}`;
+                  : `${escapeHtml(formatTimeRange12(ev, state.viewingTz))} in ${escapeHtml(viewShort)}`;
 
               return `
                 <div class="event-card" data-event-id="${escapeHtml(ev.id)}">
@@ -581,8 +706,14 @@ export function renderListView(state, weekStartKey, weekEndKey) {
                     </div>
                   </div>
                   ${state.canEdit ? `
-                    <button type="button" class="del-btn" data-action="delete-event" data-event-id="${escapeHtml(ev.id)}" title="Delete event">
-                      ${ICONS.trash}
+                    <button
+                      type="button"
+                      class="del-btn${isConfirming ? ' confirming' : ''}"
+                      data-action="delete-event"
+                      data-event-id="${escapeHtml(ev.id)}"
+                      title="${isConfirming ? 'Click again to confirm deletion' : 'Delete event'}"
+                    >
+                      ${isConfirming ? 'Confirm?' : ICONS.trash}
                     </button>
                   ` : ''}
                 </div>
@@ -592,6 +723,17 @@ export function renderListView(state, weekStartKey, weekEndKey) {
           </div>
         `;
       }).join('')}
+    </div>
+  `;
+}
+
+export function renderToast(state) {
+  if (!state.toast) return '';
+  return `
+    <div class="toast-bar" role="status">
+      <span>${escapeHtml(state.toast.message)}</span>
+      ${state.toast.onUndo ? `<button type="button" class="toast-undo" data-action="toast-undo">Undo</button>` : ''}
+      <button type="button" class="toast-close" data-action="dismiss-toast" aria-label="Dismiss">${ICONS.close}</button>
     </div>
   `;
 }

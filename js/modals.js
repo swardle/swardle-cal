@@ -81,6 +81,7 @@ export function initEventFormState(event, defaults, viewingTz) {
   return {
     id: event?.id || null,
     htmlLink: event?.htmlLink || '',
+    sharedProps: event?.sharedProps ? { ...event.sharedProps } : {},
     title: event?.title || '',
     date: startDate,
     endDate,
@@ -93,6 +94,7 @@ export function initEventFormState(event, defaults, viewingTz) {
     memo: event?.memo || '',
     allDay: event ? Boolean(event.allDay) : Boolean(defaults?.allDay),
     openTimePicker: null,
+    confirmDelete: false,
     error: '',
     saving: false,
   };
@@ -123,6 +125,7 @@ export function buildEventPayloadFromForm(form) {
   }
 
   const tz = form.timezone || VANCOUVER_TZ;
+  const sharedProps = form.sharedProps ? { ...form.sharedProps } : {};
   if (form.allDay) {
     const endDate = form.endDate || form.date;
     return {
@@ -136,6 +139,7 @@ export function buildEventPayloadFromForm(form) {
         timezone: tz,
         location: form.location.trim(),
         memo: form.memo.trim(),
+        sharedProps,
       },
     };
   }
@@ -157,6 +161,7 @@ export function buildEventPayloadFromForm(form) {
       timezone: tz,
       location: form.location.trim(),
       memo: form.memo.trim(),
+      sharedProps,
     },
   };
 }
@@ -291,9 +296,9 @@ export function renderEventModal(state) {
           <div class="modal-footer">
             <div>
               ${!readOnly && form.id ? `
-                <button type="button" class="btn danger" data-action="modal-delete" ${form.saving ? 'disabled' : ''}>
+                <button type="button" class="btn danger${form.confirmDelete ? ' confirming' : ''}" data-action="modal-delete" ${form.saving ? 'disabled' : ''}>
                   ${ICONS.trash}
-                  <span>Delete</span>
+                  <span>${form.confirmDelete ? 'Confirm delete?' : 'Delete'}</span>
                 </button>
               ` : (form.htmlLink ? `<a class="btn ghost" href="${escapeHtml(form.htmlLink)}" target="_blank" rel="noopener">Open in Google</a>` : '')}
             </div>

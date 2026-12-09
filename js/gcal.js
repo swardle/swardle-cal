@@ -127,6 +127,21 @@ export function signOutGoogle() {
   }
 }
 
+export async function runWithAuthRetry(clientId, fn) {
+  try {
+    if (!isSignedIn() && clientId) {
+      await signInWithGoogle(clientId, { prompt: '' });
+    }
+    return await fn();
+  } catch (err) {
+    if (err?.code === 'auth_expired' && clientId) {
+      await signInWithGoogle(clientId, { prompt: '' });
+      return await fn();
+    }
+    throw err;
+  }
+}
+
 async function gcalFetch(path, { method = 'GET', body } = {}) {
   if (!isSignedIn()) {
     const err = new Error('Google session expired. Click Sign in to reconnect.');
@@ -217,7 +232,10 @@ export function canEditCalendar(calendar) {
 }
 
 export function mapGoogleEventToApp(gEvent, calendarTimeZone = VANCOUVER_TZ) {
-  const sharedTz = gEvent.extendedProperties?.shared?.travelZone;
+  const sharedProps = gEvent.extendedProperties?.shared
+    ? { ...gEvent.extendedProperties.shared }
+    : {};
+  const sharedTz = sharedProps.travelZone;
   const allDay = Boolean(gEvent.start?.date && !gEvent.start?.dateTime);
   const timezone = sharedTz || gEvent.start?.timeZone || calendarTimeZone || VANCOUVER_TZ;
 
@@ -238,6 +256,7 @@ export function mapGoogleEventToApp(gEvent, calendarTimeZone = VANCOUVER_TZ) {
       location: gEvent.location || '',
       memo: gEvent.description || '',
       htmlLink: gEvent.htmlLink || '',
+      sharedProps,
     };
   }
 
@@ -255,6 +274,7 @@ export function mapGoogleEventToApp(gEvent, calendarTimeZone = VANCOUVER_TZ) {
     location: gEvent.location || '',
     memo: gEvent.description || '',
     htmlLink: gEvent.htmlLink || '',
+    sharedProps,
   };
 }
 
@@ -266,6 +286,7 @@ export function mapAppEventToGoogle(eventData) {
     description: eventData.memo || '',
     extendedProperties: {
       shared: {
+        ...(eventData.sharedProps || {}),
         travelZone: tz,
       },
     },
@@ -293,7 +314,7 @@ export function mapAppEventToGoogle(eventData) {
   return payload;
 }
 
-export async function listEvents(calendarId, calendarTimeZone = VANCOUVER_TZ) {
+export async function listEvents(calendarId, calendarTimeZone = VANCOUVER_TZ, { timeMin, timeMax } = {}) {
   const items = [];
   let pageToken = '';
   const encId = encodeURIComponent(calendarId);
@@ -303,6 +324,8 @@ export async function listEvents(calendarId, calendarTimeZone = VANCOUVER_TZ) {
       orderBy: 'startTime',
       maxResults: '2500',
     });
+    if (timeMin) qs.set('timeMin', timeMin);
+    if (timeMax) qs.set('timeMax', timeMax);
     if (pageToken) qs.set('pageToken', pageToken);
     const data = await gcalFetch(`/calendars/${encId}/events?${qs.toString()}`);
     if (Array.isArray(data?.items)) {
@@ -347,5 +370,11 @@ export async function deleteEvent(calendarId, eventId) {
 
 export function buildGoogleCalendarSettingsUrl(calendarId) {
   if (!calendarId) return 'https://calendar.google.com/calendar/u/0/r/settings';
-  return `https://calendar.google.com/calendar/u/0/r/settings/calendar/${encodeURIComponent(btoa(calendarId))}`;
+  try {
+    const bytes = new TextEncoder().encode(calendarId);
+    const bin = Array.from(bytes, (b) => String.fromCharCode(b)).join('');
+    return `https://calendar.google.com/calendar/u/0/r/settings/calendar/${encodeURIComponent(btoa(bin))}`;
+  } catch {
+    return 'https://calendar.google.com/calendar/u/0/r/settings';
+  }
 }

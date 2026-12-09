@@ -6,10 +6,12 @@ import {
   canEditCalendar,
   createEvent,
   deleteEvent,
+  isSignedIn,
   listCalendars,
   listEvents,
   pickPreferredCalendar,
   restoreSession,
+  runWithAuthRetry,
   signInWithGoogle,
   signOutGoogle,
   updateEvent,
@@ -34,6 +36,8 @@ import {
   diffDays,
   ensureZoneInMap,
   formatDateKey,
+  formatShortTzLabel,
+  formatTime12,
   formatTime24,
   pad2,
   startOfWeekKey,
@@ -45,6 +49,7 @@ import {
   renderMonthView,
   renderStatusBanner,
   renderSubbar,
+  renderToast,
   renderTopbar,
   renderWeekView,
 } from './views.js';
@@ -53,6 +58,10 @@ const STORAGE_VIEWING_TZ = 'travelCalViewingTz_v1';
 const STORAGE_CUSTOM_ZONES = 'travelCalCustomZones_v1';
 const STORAGE_CLIENT_ID = 'travelCalGoogleClientId_v1';
 const STORAGE_SELECTED_CAL = 'travelCalSelectedCalId_v1';
+const AUTO_REFRESH_INTERVAL_MS = 120000;
+const FETCH_HALF_WINDOW_DAYS = 365;
+const FETCH_EDGE_BUFFER_DAYS = 45;
+const WEEK_HOUR_PX = 44;
 
 function loadSavedZones() {
   const map = { ...DEFAULT_ZONES };
@@ -123,6 +132,7 @@ const state = {
   hasHardcodedClientId: Boolean((APP_CONFIG.googleClientId || '').trim()),
   calendars: [],
   selectedCalendar: null,
+  fetchedWindow: null, // { calendarId, minKey, maxKey }
   canEdit: true,
   calMenuOpen: false,
 
@@ -134,6 +144,8 @@ const state = {
   maxChipsPerCell: 3,
 
   eventForm: null,
+  confirmDeleteId: null,
+  toast: null, // { message, onUndo }
   addZoneOpen: false,
   addZoneTarget: 'viewing', // 'viewing' | 'form'
   zoneSearch: '',
@@ -146,6 +158,21 @@ let monthResizeObserver = null;
 let wheelLocked = false;
 let touchStart = null;
 let dragGhostEl = null;
+let confirmDeleteTimer = null;
+let toastTimer = null;
+let lastRefreshAt = 0;
+let pendingScrollToMorning = false;
+
+function computeFetchWindow(centerKey) {
+  const minKey = addDays(centerKey, -FETCH_HALF_WINDOW_DAYS);
+  const maxKey = addDays(centerKey, FETCH_HALF_WINDOW_DAYS);
+  return {
+    minKey,
+    maxKey,
+    timeMin: `${minKey}T00:00:00Z`,
+    timeMax: `${maxKey}T23:59:59Z`,
+  };
+}
 
 function absorbEventZones(events) {
   let updated = state.zones;
@@ -160,9 +187,44 @@ function absorbEventZones(events) {
   }
 }
 
+function clearDeleteConfirm() {
+  if (confirmDeleteTimer) {
+    clearTimeout(confirmDeleteTimer);
+    confirmDeleteTimer = null;
+  }
+  state.confirmDeleteId = null;
+  if (state.eventForm) state.eventForm.confirmDelete = false;
+}
+
+function showToast(message, onUndo = null, durationMs = 5000) {
+  if (toastTimer) clearTimeout(toastTimer);
+  state.toast = { message, onUndo };
+  render();
+  toastTimer = setTimeout(() => {
+    state.toast = null;
+    toastTimer = null;
+    render();
+  }, durationMs);
+}
+
+function dismissToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (state.toast) {
+    state.toast = null;
+    render();
+  }
+}
+
 function render() {
   const root = document.getElementById('root');
   if (!root) return;
+
+  // Preserve scroll positions of scrollable views across in-view renders
+  const prevWeekScroll = document.getElementById('weekGrid')?.scrollTop ?? null;
+  const prevDayScroll = document.getElementById('dayHourly')?.scrollTop ?? null;
 
   const weekStartKey = startOfWeekKey(state.anchorKey);
   const weekEndKey = addDays(weekStartKey, 6);
@@ -191,11 +253,43 @@ function render() {
       ${renderEventModal(state)}
       ${renderAddZoneModal(state)}
       ${renderShareModal(state)}
+      ${renderToast(state)}
     </div>
   `;
 
   attachMonthObservers();
   scrollActiveTimeOptions();
+
+  // Scroll Week/Day views to 7:00 AM on first switch, otherwise restore scrollTop
+  if (state.view === 'week') {
+    const wg = document.getElementById('weekGrid');
+    if (wg) {
+      if (pendingScrollToMorning) {
+        wg.scrollTop = 7 * WEEK_HOUR_PX;
+        pendingScrollToMorning = false;
+      } else if (prevWeekScroll !== null) {
+        wg.scrollTop = prevWeekScroll;
+      }
+    }
+  } else if (state.view === 'day') {
+    const dh = document.getElementById('dayHourly');
+    if (dh) {
+      if (pendingScrollToMorning) {
+        const row7 = dh.querySelector('[data-hour-row="7"]');
+        if (row7) dh.scrollTop = Math.max(0, row7.offsetTop - dh.offsetTop - 8);
+        pendingScrollToMorning = false;
+      } else if (prevDayScroll !== null) {
+        dh.scrollTop = prevDayScroll;
+      }
+    }
+  }
+}
+
+function updateLiveClockInPlace() {
+  const el = document.getElementById('liveClockValue');
+  if (!el) return;
+  const now = new Date();
+  el.textContent = `${formatTime12(now, state.viewingTz)} ${formatShortTzLabel(now, state.viewingTz)}`;
 }
 
 function scrollActiveTimeOptions() {
@@ -243,8 +337,7 @@ function attachMonthObservers() {
   grid.addEventListener('wheel', (e) => {
     if (wheelLocked || Math.abs(e.deltaY) < 28) return;
     wheelLocked = true;
-    state.anchorKey = addMonths(state.anchorKey, e.deltaY > 0 ? 1 : -1);
-    render();
+    navigateAnchor(addMonths(state.anchorKey, e.deltaY > 0 ? 1 : -1));
     setTimeout(() => {
       wheelLocked = false;
     }, 450);
@@ -268,10 +361,66 @@ function attachMonthObservers() {
     const dx = t.clientX - start.x;
     const dy = t.clientY - start.y;
     if (Math.abs(dx) > 55 && Math.abs(dx) > 1.5 * Math.abs(dy)) {
-      state.anchorKey = addMonths(state.anchorKey, dx < 0 ? 1 : -1);
-      render();
+      navigateAnchor(addMonths(state.anchorKey, dx < 0 ? 1 : -1));
     }
   }, { passive: true });
+}
+
+function navigateAnchor(nextKey) {
+  state.anchorKey = nextKey;
+  render();
+  maybeExtendFetchWindow();
+}
+
+function setViewMode(nextView) {
+  if (state.view === nextView) return;
+  state.view = nextView;
+  if (nextView === 'week' || nextView === 'day') {
+    pendingScrollToMorning = true;
+  }
+  render();
+}
+
+async function fetchEventsForCurrentWindow(cal, { silent = false, retryAuth = true } = {}) {
+  const win = computeFetchWindow(state.anchorKey);
+  if (!silent) {
+    state.loading = true;
+    state.errorBanner = '';
+    render();
+  }
+  try {
+    const doFetch = () => listEvents(cal.id, cal.timeZone, { timeMin: win.timeMin, timeMax: win.timeMax });
+    const events = retryAuth
+      ? await runWithAuthRetry(state.clientIdInput, doFetch)
+      : await doFetch();
+    state.events = events;
+    state.fetchedWindow = { calendarId: cal.id, minKey: win.minKey, maxKey: win.maxKey };
+    state.authExpired = false;
+    lastRefreshAt = Date.now();
+    absorbEventZones(events);
+  } catch (err) {
+    if (!silent) {
+      state.errorBanner = err.message || 'Failed to fetch events.';
+      state.authExpired = err.code === 'auth_expired';
+    }
+  } finally {
+    if (!silent) state.loading = false;
+    render();
+  }
+}
+
+function maybeExtendFetchWindow() {
+  if (state.mode !== 'google' || !state.selectedCalendar || state.loading) return;
+  const fw = state.fetchedWindow;
+  if (!fw || fw.calendarId !== state.selectedCalendar.id) {
+    fetchEventsForCurrentWindow(state.selectedCalendar, { silent: true, retryAuth: false });
+    return;
+  }
+  const nearStart = state.anchorKey < addDays(fw.minKey, FETCH_EDGE_BUFFER_DAYS);
+  const nearEnd = state.anchorKey > addDays(fw.maxKey, -FETCH_EDGE_BUFFER_DAYS);
+  if (nearStart || nearEnd) {
+    fetchEventsForCurrentWindow(state.selectedCalendar, { silent: true, retryAuth: false });
+  }
 }
 
 async function loadGoogleCalendarsAndEvents() {
@@ -280,7 +429,7 @@ async function loadGoogleCalendarsAndEvents() {
   state.authExpired = false;
   render();
   try {
-    const calendars = await listCalendars();
+    const calendars = await runWithAuthRetry(state.clientIdInput, () => listCalendars());
     state.calendars = calendars;
     const chosen = pickPreferredCalendar(calendars, {
       requestedId: getRequestedCalId(),
@@ -303,8 +452,6 @@ async function selectGoogleCalendar(cal, persist = true) {
   state.canEdit = canEditCalendar(cal);
   state.mode = 'google';
   state.calMenuOpen = false;
-  state.loading = true;
-  state.errorBanner = '';
   if (persist) {
     try {
       localStorage.setItem(STORAGE_SELECTED_CAL, cal.id);
@@ -312,18 +459,7 @@ async function selectGoogleCalendar(cal, persist = true) {
       // ignore
     }
   }
-  render();
-  try {
-    const events = await listEvents(cal.id, cal.timeZone);
-    state.events = events;
-    absorbEventZones(events);
-  } catch (err) {
-    state.errorBanner = err.message || 'Failed to fetch events.';
-    state.authExpired = err.code === 'auth_expired';
-  } finally {
-    state.loading = false;
-    render();
-  }
+  await fetchEventsForCurrentWindow(cal, { silent: false, retryAuth: true });
 }
 
 async function handleGoogleSignIn(prompt = '') {
@@ -356,32 +492,41 @@ async function handleGoogleSignIn(prompt = '') {
 
 async function handleSaveEvent(payload, existingId) {
   if (state.mode === 'google' && state.selectedCalendar) {
+    const calId = state.selectedCalendar.id;
     const calTz = state.selectedCalendar.timeZone;
-    const saved = existingId
-      ? await updateEvent(state.selectedCalendar.id, existingId, payload, calTz)
-      : await createEvent(state.selectedCalendar.id, payload, calTz);
+    const saved = await runWithAuthRetry(state.clientIdInput, () => (
+      existingId
+        ? updateEvent(calId, existingId, payload, calTz)
+        : createEvent(calId, payload, calTz)
+    ));
     if (existingId) {
       state.events = state.events.map((e) => (e.id === existingId ? saved : e));
     } else {
       state.events = [...state.events, saved];
     }
-    return;
+    return saved;
   }
 
   // Demo mode persistence
   if (existingId) {
-    state.events = state.events.map((e) => (e.id === existingId ? { ...e, ...payload, id: existingId } : e));
-  } else {
-    state.events = [...state.events, { ...payload, id: `demo-${Date.now()}` }];
+    const updated = { ...payload, id: existingId };
+    state.events = state.events.map((e) => (e.id === existingId ? { ...e, ...updated } : e));
+    saveDemoEvents(state.events);
+    return updated;
   }
+  const created = { ...payload, id: `demo-${Date.now()}` };
+  state.events = [...state.events, created];
   saveDemoEvents(state.events);
+  return created;
 }
 
 async function handleDeleteEvent(eventId) {
   if (!state.canEdit) return;
+  clearDeleteConfirm();
   if (state.mode === 'google' && state.selectedCalendar) {
+    const calId = state.selectedCalendar.id;
     try {
-      await deleteEvent(state.selectedCalendar.id, eventId);
+      await runWithAuthRetry(state.clientIdInput, () => deleteEvent(calId, eventId));
       state.events = state.events.filter((e) => e.id !== eventId);
     } catch (err) {
       state.errorBanner = err.message || 'Could not delete event.';
@@ -403,6 +548,19 @@ async function handleMoveEvent(ev, targetDateKey) {
     : formatDateKey(new Date(ev.start), state.viewingTz);
   if (origDateKey === targetDateKey) return;
 
+  const previousPayload = {
+    title: ev.title,
+    allDay: ev.allDay,
+    startDate: ev.startDate,
+    endDate: ev.endDate,
+    start: ev.start,
+    end: ev.end,
+    timezone: ev.timezone,
+    location: ev.location,
+    memo: ev.memo,
+    sharedProps: ev.sharedProps ? { ...ev.sharedProps } : {},
+  };
+
   const deltaDays = diffDays(origDateKey, targetDateKey);
   let payload;
   if (ev.allDay) {
@@ -412,7 +570,7 @@ async function handleMoveEvent(ev, targetDateKey) {
     const nextStart = addDays(startKey, deltaDays);
     const nextEnd = addDays(nextStart, span);
     payload = {
-      ...ev,
+      ...previousPayload,
       startDate: nextStart,
       endDate: nextEnd,
       start: zonedDateTimeToDate(nextStart, '00:00', tz).toISOString(),
@@ -426,7 +584,7 @@ async function handleMoveEvent(ev, targetDateKey) {
     const durMs = ev.end ? Math.max(900000, new Date(ev.end).getTime() - new Date(ev.start).getTime()) : 3600000;
     const nextEndDt = new Date(nextStartDt.getTime() + durMs);
     payload = {
-      ...ev,
+      ...previousPayload,
       startDate: nextNativeDate,
       endDate: formatDateKey(nextEndDt, tz),
       start: nextStartDt.toISOString(),
@@ -436,16 +594,34 @@ async function handleMoveEvent(ev, targetDateKey) {
 
   try {
     await handleSaveEvent(payload, ev.id);
+    showToast(`Moved “${ev.title}” to ${targetDateKey}`, async () => {
+      try {
+        await handleSaveEvent(previousPayload, ev.id);
+      } catch (err) {
+        state.errorBanner = err.message || 'Could not undo move.';
+      }
+      render();
+    });
   } catch (err) {
     state.errorBanner = err.message || 'Could not move event.';
     state.authExpired = err.code === 'auth_expired';
+    render();
   }
-  render();
 }
 
 function openEventEditor(ev, defaults = null) {
+  clearDeleteConfirm();
   state.eventForm = initEventFormState(ev, defaults, state.viewingTz);
   render();
+}
+
+function openNewEventForCurrentView() {
+  if (!state.canEdit) return;
+  const todayInView = formatDateKey(new Date(), state.viewingTz);
+  const defaultDate = state.view === 'month' && state.anchorKey.slice(0, 7) === todayInView.slice(0, 7)
+    ? todayInView
+    : state.anchorKey;
+  openEventEditor(null, { date: defaultDate });
 }
 
 function exportBackupJson() {
@@ -482,7 +658,7 @@ function setViewingTz(tz) {
   render();
 }
 
-// Delegated click & input handlers
+// Delegated click handler
 document.addEventListener('click', async (e) => {
   const root = document.getElementById('root');
   if (!root || !root.contains(e.target)) return;
@@ -497,6 +673,45 @@ document.addEventListener('click', async (e) => {
   if (state.eventForm?.openTimePicker && !e.target.closest('.time-field')) {
     state.eventForm.openTimePicker = null;
     render();
+  }
+
+  // Reset inline delete confirmation if clicking anything other than a delete button
+  if ((state.confirmDeleteId || state.eventForm?.confirmDelete)
+    && !e.target.closest('[data-action="delete-event"]')
+    && !e.target.closest('[data-action="modal-delete"]')) {
+    clearDeleteConfirm();
+    render();
+  }
+
+  // Handle explicit delete button BEFORE checking card [data-event-id]
+  const deleteBtn = e.target.closest('[data-action="delete-event"]');
+  if (deleteBtn) {
+    e.stopPropagation();
+    const id = deleteBtn.dataset.eventId;
+    if (state.confirmDeleteId === id) {
+      await handleDeleteEvent(id);
+    } else {
+      clearDeleteConfirm();
+      state.confirmDeleteId = id;
+      render();
+      confirmDeleteTimer = setTimeout(() => {
+        state.confirmDeleteId = null;
+        confirmDeleteTimer = null;
+        render();
+      }, 3000);
+    }
+    return;
+  }
+
+  // Check event clicks (Week .week-ev, Week all-day .ev, Day .ev-block, Month .month-bar, List .event-card)
+  // BEFORE checking container slot-click so clicking an event in Week/Day always edits it!
+  const evEl = e.target.closest('[data-event-id]');
+  if (evEl && !evEl.classList.contains('mchip')) {
+    const ev = state.events.find((x) => x.id === evEl.dataset.eventId);
+    if (ev) {
+      openEventEditor(ev);
+      return;
+    }
   }
 
   const actionEl = e.target.closest('[data-action]');
@@ -568,7 +783,7 @@ document.addEventListener('click', async (e) => {
 
       case 'refresh':
         if (state.mode === 'google' && state.selectedCalendar) {
-          await selectGoogleCalendar(state.selectedCalendar, false);
+          await fetchEventsForCurrentWindow(state.selectedCalendar, { silent: false, retryAuth: true });
         }
         return;
 
@@ -619,6 +834,7 @@ document.addEventListener('click', async (e) => {
         signOutGoogle();
         state.mode = 'demo';
         state.selectedCalendar = null;
+        state.fetchedWindow = null;
         state.calendars = [];
         state.canEdit = true;
         state.events = loadDemoEvents();
@@ -636,45 +852,50 @@ document.addEventListener('click', async (e) => {
         render();
         return;
 
+      case 'toast-undo': {
+        const undoFn = state.toast?.onUndo;
+        dismissToast();
+        if (undoFn) await undoFn();
+        return;
+      }
+
+      case 'dismiss-toast':
+        dismissToast();
+        return;
+
       case 'nav-prev':
-        state.anchorKey = state.view === 'month'
-          ? addMonths(state.anchorKey, -1)
-          : addDays(state.anchorKey, state.view === 'day' ? -1 : -7);
-        render();
+        navigateAnchor(
+          state.view === 'month'
+            ? addMonths(state.anchorKey, -1)
+            : addDays(state.anchorKey, state.view === 'day' ? -1 : -7),
+        );
         return;
 
       case 'nav-next':
-        state.anchorKey = state.view === 'month'
-          ? addMonths(state.anchorKey, 1)
-          : addDays(state.anchorKey, state.view === 'day' ? 1 : 7);
-        render();
+        navigateAnchor(
+          state.view === 'month'
+            ? addMonths(state.anchorKey, 1)
+            : addDays(state.anchorKey, state.view === 'day' ? 1 : 7),
+        );
         return;
 
       case 'nav-today':
-        state.anchorKey = formatDateKey(new Date(), state.viewingTz);
-        render();
+        navigateAnchor(formatDateKey(new Date(), state.viewingTz));
         return;
 
       case 'set-view':
-        state.view = actionEl.dataset.view;
-        render();
+        setViewMode(actionEl.dataset.view);
         return;
 
       case 'open-day':
         e.stopPropagation();
         state.anchorKey = actionEl.dataset.date;
-        state.view = 'day';
-        render();
+        setViewMode('day');
         return;
 
-      case 'add-event': {
-        const todayInView = formatDateKey(new Date(), state.viewingTz);
-        const defaultDate = state.view === 'month' && state.anchorKey.slice(0, 7) === todayInView.slice(0, 7)
-          ? todayInView
-          : state.anchorKey;
-        openEventEditor(null, { date: defaultDate });
+      case 'add-event':
+        openNewEventForCurrentView();
         return;
-      }
 
       case 'slot-click': {
         if (!state.canEdit) return;
@@ -689,12 +910,8 @@ document.addEventListener('click', async (e) => {
         return;
       }
 
-      case 'delete-event':
-        e.stopPropagation();
-        await handleDeleteEvent(actionEl.dataset.eventId);
-        return;
-
       case 'close-modal':
+        clearDeleteConfirm();
         state.eventForm = null;
         render();
         return;
@@ -723,7 +940,18 @@ document.addEventListener('click', async (e) => {
 
       case 'modal-delete':
         if (state.eventForm?.id) {
-          await handleDeleteEvent(state.eventForm.id);
+          if (state.eventForm.confirmDelete) {
+            await handleDeleteEvent(state.eventForm.id);
+          } else {
+            clearDeleteConfirm();
+            state.eventForm.confirmDelete = true;
+            render();
+            confirmDeleteTimer = setTimeout(() => {
+              if (state.eventForm) state.eventForm.confirmDelete = false;
+              confirmDeleteTimer = null;
+              render();
+            }, 3000);
+          }
         }
         return;
 
@@ -740,6 +968,7 @@ document.addEventListener('click', async (e) => {
           render();
           try {
             await handleSaveEvent(res.payload, state.eventForm.id);
+            clearDeleteConfirm();
             state.eventForm = null;
           } catch (err) {
             state.eventForm.saving = false;
@@ -750,14 +979,6 @@ document.addEventListener('click', async (e) => {
         }
         return;
     }
-  }
-
-  // Click on an event card / block / bar / week ev (non-dragged)
-  const evEl = e.target.closest('[data-event-id]');
-  if (evEl && !evEl.classList.contains('mchip')) {
-    const ev = state.events.find((x) => x.id === evEl.dataset.eventId);
-    if (ev) openEventEditor(ev);
-    return;
   }
 
   // Click on empty month cell
@@ -880,8 +1101,11 @@ document.addEventListener('change', (e) => {
   }
 });
 
-// Keyboard shortcuts: Esc closes modals; 1/2/3 switches YVR / SFO / Tokyo instantly
+// Keyboard shortcuts:
+// Esc closes modals; 1/2/3 switches YVR/SFO/Tokyo; ArrowLeft/Right navigates;
+// t = Today; n = New event; m/w/d/l = Month/Week/Day/List
 document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const tag = document.activeElement?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
@@ -890,6 +1114,7 @@ document.addEventListener('keydown', (e) => {
       state.addZoneOpen = false;
       render();
     } else if (state.eventForm) {
+      clearDeleteConfirm();
       state.eventForm = null;
       render();
     } else if (state.shareOpen) {
@@ -898,22 +1123,49 @@ document.addEventListener('keydown', (e) => {
     } else if (state.calMenuOpen) {
       state.calMenuOpen = false;
       render();
+    } else if (state.toast) {
+      dismissToast();
     }
     return;
   }
 
   if (typing || state.eventForm || state.addZoneOpen || state.shareOpen) return;
-  if (e.key === '1') setViewingTz(VANCOUVER_TZ);
-  if (e.key === '2') setViewingTz(SFO_TZ);
-  if (e.key === '3') setViewingTz(TOKYO_TZ);
+  const k = e.key.toLowerCase();
+  if (k === '1') setViewingTz(VANCOUVER_TZ);
+  else if (k === '2') setViewingTz(SFO_TZ);
+  else if (k === '3') setViewingTz(TOKYO_TZ);
+  else if (e.key === 'ArrowLeft') {
+    navigateAnchor(
+      state.view === 'month'
+        ? addMonths(state.anchorKey, -1)
+        : addDays(state.anchorKey, state.view === 'day' ? -1 : -7),
+    );
+  } else if (e.key === 'ArrowRight') {
+    navigateAnchor(
+      state.view === 'month'
+        ? addMonths(state.anchorKey, 1)
+        : addDays(state.anchorKey, state.view === 'day' ? 1 : 7),
+    );
+  } else if (k === 't') navigateAnchor(formatDateKey(new Date(), state.viewingTz));
+  else if (k === 'n') openNewEventForCurrentView();
+  else if (k === 'm') setViewMode('month');
+  else if (k === 'w') setViewMode('week');
+  else if (k === 'd') setViewMode('day');
+  else if (k === 'l') setViewMode('list');
 });
 
-// Keep live clock chip fresh every 30s (only when no modal is open so focus isn't disturbed)
-setInterval(() => {
-  if (!state.eventForm && !state.addZoneOpen && !state.shareOpen && !state.calMenuOpen) {
-    render();
-  }
-}, 30000);
+// Auto-refresh from Google Calendar when returning to the tab (throttled to every 2 minutes)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (state.mode !== 'google' || !state.selectedCalendar || state.loading) return;
+  if (state.eventForm || state.shareOpen || state.addZoneOpen) return;
+  if (Date.now() - lastRefreshAt < AUTO_REFRESH_INTERVAL_MS) return;
+  if (!isSignedIn()) return; // avoid unsolicited popups on focus; actions still auto-retry on click
+  fetchEventsForCurrentWindow(state.selectedCalendar, { silent: true, retryAuth: false });
+});
+
+// Update ONLY the live clock text every 30s (no full DOM rebuild or scroll reset)
+setInterval(updateLiveClockInPlace, 30000);
 
 // Boot: restore Google session if token is still valid in sessionStorage
 (async function boot() {
