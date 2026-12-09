@@ -5,7 +5,7 @@
 export const APP_CONFIG = {
   // Paste your Google Cloud OAuth 2.0 Web Client ID here when deploying,
   // or leave empty to enter it right inside the app's Connect / Share dialog.
-  googleClientId: '',
+  googleClientId: '655921528328-eqcabgq94lu3vf5ofdu8aoagio0174id.apps.googleusercontent.com',
 
   // Preferred calendar name to auto-select after signing in (case & dash insensitive).
   defaultCalendarName: 'Travel – Japan',
