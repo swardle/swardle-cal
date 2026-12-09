@@ -173,7 +173,13 @@ export function renderEventModal(state) {
   const previewConversions = previewStart
     ? ['America/Vancouver', 'America/Los_Angeles', 'Asia/Tokyo']
         .filter((tz) => state.zones[tz])
-        .map((tz) => `${state.zones[tz].name}: ${formatTime12(previewStart, tz)}`)
+        .map((tz) => {
+          const dKey = formatDateKey(previewStart, tz);
+          const dayNote = dKey !== form.date
+            ? ` (${new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(new Date(`${dKey}T00:00:00Z`))})`
+            : '';
+          return `${state.zones[tz].name}: ${formatTime12(previewStart, tz)}${dayNote}`;
+        })
         .join(' · ')
     : '';
 

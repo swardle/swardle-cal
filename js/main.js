@@ -469,7 +469,11 @@ function exportBackupJson() {
 
 function setViewingTz(tz) {
   if (!state.zones[tz]) return;
+  const wasToday = state.anchorKey === formatDateKey(new Date(), state.viewingTz);
   state.viewingTz = tz;
+  if (wasToday) {
+    state.anchorKey = formatDateKey(new Date(), tz);
+  }
   try {
     localStorage.setItem(STORAGE_VIEWING_TZ, tz);
   } catch {
@@ -663,9 +667,14 @@ document.addEventListener('click', async (e) => {
         render();
         return;
 
-      case 'add-event':
-        openEventEditor(null, { date: state.anchorKey });
+      case 'add-event': {
+        const todayInView = formatDateKey(new Date(), state.viewingTz);
+        const defaultDate = state.view === 'month' && state.anchorKey.slice(0, 7) === todayInView.slice(0, 7)
+          ? todayInView
+          : state.anchorKey;
+        openEventEditor(null, { date: defaultDate });
         return;
+      }
 
       case 'slot-click': {
         if (!state.canEdit) return;
@@ -776,7 +785,7 @@ document.addEventListener('pointerdown', (e) => {
 
   const onMove = (me) => {
     const dist = Math.hypot(me.clientX - startX, me.clientY - startY);
-    if (!moved && dist > 6 && state.canEdit) {
+    if (!moved && dist > 14 && state.canEdit) {
       moved = true;
       dragGhostEl = document.createElement('div');
       dragGhostEl.className = 'mchip drag-ghost';
@@ -859,6 +868,14 @@ document.addEventListener('change', (e) => {
     state.eventForm.openTimePicker = null;
     render();
   } else if ((el.dataset.formField === 'date' || el.dataset.formField === 'endDate') && state.eventForm) {
+    const field = el.dataset.formField;
+    state.eventForm[field] = el.value;
+    if (field === 'date' && !state.eventForm.endDateTouched) {
+      state.eventForm.endDate = el.value;
+    }
+    if (field === 'endDate') {
+      state.eventForm.endDateTouched = true;
+    }
     render();
   }
 });
