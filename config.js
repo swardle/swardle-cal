@@ -8,7 +8,7 @@ export const APP_CONFIG = {
   googleClientId: '655921528328-eqcabgq94lu3vf5ofdu8aoagio0174id.apps.googleusercontent.com',
 
   // Preferred calendar name to auto-select after signing in (case & dash insensitive).
-  defaultCalendarName: 'Travel – Japan',
+  defaultCalendarName: 'Travel – Japan & Vancouver',
 
   // Optional: hardcode a specific Google Calendar ID (can also be passed via ?calId=...)
   defaultCalendarId: '',
