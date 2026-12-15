@@ -158,6 +158,10 @@ export function renderTopbar(state) {
       <div class="topbar-actions">
         ${calDropdownHtml}
         ${googleBtnHtml}
+        <button type="button" class="btn ghost" data-action="open-import" title="Import events from a Travel Scheduler JSON backup">
+          ${ICONS.upload}
+          <span>Import</span>
+        </button>
         <button type="button" class="btn ghost" data-action="export-json" title="Download a JSON backup of events">
           ${ICONS.download}
           <span>Export</span>

@@ -1,6 +1,6 @@
 // Modals: Event Add/Edit/View (with custom scroll-snap 12h time picker), Add Zone, and Share & Google Connect.
 
-import { buildGoogleCalendarSettingsUrl } from './gcal.js';
+import { buildGoogleCalendarSettingsUrl, parseImportedCalendarJson } from './gcal.js';
 import { ICONS, escapeHtml, renderFlagStamp } from './icons.js';
 import {
   VANCOUVER_TZ,
@@ -461,6 +461,160 @@ export function renderShareModal(state) {
           <div class="modal-footer">
             <div></div>
             <button type="button" class="btn primary" data-action="close-share">Done</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderImportModal(state) {
+  const imp = state.importState;
+  if (!imp) return '';
+
+  const connected = state.mode === 'google';
+  let preview = null;
+  let parseErr = '';
+  if (imp.rawJson.trim()) {
+    try {
+      preview = parseImportedCalendarJson(imp.rawJson, { skipDuplicates: imp.skipDuplicates });
+    } catch (err) {
+      parseErr = err.message;
+    }
+  }
+
+  const pct = imp.progress && imp.progress.total > 0
+    ? Math.round((imp.progress.done / imp.progress.total) * 100)
+    : 0;
+  const canRun = Boolean(
+    connected
+    && preview
+    && preview.events.length > 0
+    && !imp.busy
+    && (imp.target !== 'new' || imp.newCalName.trim().length > 0)
+    && (imp.target !== 'current' || state.canEdit),
+  );
+
+  return `
+    <div class="modal-overlay" data-action="close-import">
+      <div class="modal-wrap" data-stop-prop="1">
+        <div class="screen">
+          <div class="modal-header">
+            <div class="t">Import Calendar JSON</div>
+            <button type="button" class="x" data-action="close-import" aria-label="Close" ${imp.busy ? 'disabled' : ''}>${ICONS.close}</button>
+          </div>
+
+          <div class="form">
+            ${!connected ? `
+              <div class="gcal-msg err">
+                Sign in with Google first to create a new Google Calendar and import your events.
+                <div style="margin-top:8px">
+                  <button type="button" class="btn primary" data-action="quick-signin" ${state.authBusy ? 'disabled' : ''}>
+                    ${ICONS.google}
+                    <span>${state.authBusy ? 'Signing in…' : 'Sign in with Google'}</span>
+                  </button>
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="field">
+              <label>Destination</label>
+              <div class="import-mode-tabs">
+                <button
+                  type="button"
+                  class="import-mode-tab${imp.target === 'new' ? ' active' : ''}"
+                  data-action="import-set-target"
+                  data-target="new"
+                  ${imp.busy ? 'disabled' : ''}
+                >Create new calendar</button>
+                <button
+                  type="button"
+                  class="import-mode-tab${imp.target === 'current' ? ' active' : ''}"
+                  data-action="import-set-target"
+                  data-target="current"
+                  ${imp.busy || !connected || !state.canEdit ? 'disabled' : ''}
+                >Add to current</button>
+              </div>
+            </div>
+
+            ${imp.target === 'new' ? `
+              <div class="field">
+                <label>New Google Calendar name</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Travel – Japan & Vancouver"
+                  value="${escapeHtml(imp.newCalName)}"
+                  data-action="import-cal-name"
+                  ${imp.busy ? 'disabled' : ''}
+                />
+              </div>
+            ` : `
+              <div class="note-strip">
+                Events will be added to <strong>${escapeHtml(state.selectedCalendar?.summary || 'your current calendar')}</strong>.
+              </div>
+            `}
+
+            <div class="field">
+              <label>Export JSON file (from Travel Scheduler)</label>
+              <div class="file-drop-row">
+                <input
+                  type="file"
+                  id="importFileInput"
+                  accept=".json,application/json"
+                  data-action="import-file"
+                  ${imp.busy ? 'disabled' : ''}
+                />
+              </div>
+              <div class="hint">Or paste the exported JSON below:</div>
+              <textarea
+                rows="4"
+                placeholder='{"events":[...]}'
+                data-action="import-json-text"
+                style="margin-top:6px;font-family:ui-monospace,monospace;font-size:11.5px"
+                ${imp.busy ? 'disabled' : ''}
+              >${escapeHtml(imp.rawJson)}</textarea>
+            </div>
+
+            <div class="checkbox-row">
+              <input
+                type="checkbox"
+                id="importSkipDupes"
+                ${imp.skipDuplicates ? 'checked' : ''}
+                data-action="import-skip-dupes"
+                ${imp.busy ? 'disabled' : ''}
+              />
+              <label for="importSkipDupes">Skip exact duplicate events</label>
+            </div>
+
+            ${parseErr ? `<div class="err">${escapeHtml(parseErr)}</div>` : ''}
+
+            ${preview ? `
+              <div class="gcal-msg ok">
+                <strong>${preview.events.length}</strong> event${preview.events.length === 1 ? '' : 's'} ready to import
+                ${preview.skippedDuplicates ? ` · ${preview.skippedDuplicates} exact duplicate${preview.skippedDuplicates === 1 ? '' : 's'} skipped` : ''}
+                ${preview.fixedCount ? ` · ${preview.fixedCount} invalid end time${preview.fixedCount === 1 ? '' : 's'} auto-fixed` : ''}.
+                Preserves every event's YVR / SFO / Tokyo flag and color.
+              </div>
+            ` : ''}
+
+            ${imp.progress ? `
+              <div style="display:flex;flex-direction:column;gap:6px">
+                <div style="font-size:12px;font-weight:600;color:var(--ink)">${escapeHtml(imp.statusText || `Importing ${imp.progress.done} of ${imp.progress.total}…`)}</div>
+                <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+              </div>
+            ` : ''}
+
+            ${imp.resultMsg ? `<div class="gcal-msg ${imp.resultMsg.type}">${escapeHtml(imp.resultMsg.text)}</div>` : ''}
+          </div>
+
+          <div class="modal-footer">
+            <div></div>
+            <div style="display:flex;gap:10px">
+              <button type="button" class="btn ghost" data-action="close-import" ${imp.busy ? 'disabled' : ''}>Close</button>
+              <button type="button" class="btn primary" data-action="run-import" ${canRun ? '' : 'disabled'}>
+                ${imp.busy ? 'Importing…' : (imp.target === 'new' ? 'Create calendar & import' : 'Import events')}
+              </button>
+            </div>
           </div>
         </div>
       </div>

@@ -4,11 +4,14 @@ import { APP_CONFIG } from '../config.js';
 import { loadDemoEvents, saveDemoEvents } from './demo.js';
 import {
   canEditCalendar,
+  createCalendar,
   createEvent,
   deleteEvent,
+  importEventsBatch,
   isSignedIn,
   listCalendars,
   listEvents,
+  parseImportedCalendarJson,
   pickPreferredCalendar,
   restoreSession,
   runWithAuthRetry,
@@ -22,6 +25,7 @@ import {
   initEventFormState,
   renderAddZoneModal,
   renderEventModal,
+  renderImportModal,
   renderShareModal,
 } from './modals.js';
 import {
@@ -146,6 +150,7 @@ const state = {
   eventForm: null,
   confirmDeleteId: null,
   toast: null, // { message, onUndo }
+  importState: null,
   addZoneOpen: false,
   addZoneTarget: 'viewing', // 'viewing' | 'form'
   zoneSearch: '',
@@ -253,6 +258,7 @@ function render() {
       ${renderEventModal(state)}
       ${renderAddZoneModal(state)}
       ${renderShareModal(state)}
+      ${renderImportModal(state)}
       ${renderToast(state)}
     </div>
   `;
@@ -643,6 +649,75 @@ function exportBackupJson() {
   URL.revokeObjectURL(url);
 }
 
+async function handleRunImport() {
+  const imp = state.importState;
+  if (!imp || imp.busy || state.mode !== 'google') return;
+
+  let parsed;
+  try {
+    parsed = parseImportedCalendarJson(imp.rawJson, { skipDuplicates: imp.skipDuplicates });
+  } catch (err) {
+    imp.resultMsg = { type: 'err', text: err.message };
+    render();
+    return;
+  }
+  if (!parsed.events.length) {
+    imp.resultMsg = { type: 'err', text: 'No events found to import.' };
+    render();
+    return;
+  }
+
+  imp.busy = true;
+  imp.resultMsg = null;
+  imp.progress = { done: 0, total: parsed.events.length, created: 0, failures: 0 };
+  imp.statusText = imp.target === 'new'
+    ? `Creating calendar “${imp.newCalName.trim()}”…`
+    : `Importing 0 of ${parsed.events.length}…`;
+  render();
+
+  try {
+    let targetCal = state.selectedCalendar;
+    if (imp.target === 'new') {
+      const name = imp.newCalName.trim();
+      if (!name) throw new Error('Enter a name for the new Google Calendar.');
+      targetCal = await runWithAuthRetry(state.clientIdInput, () => createCalendar(name, state.viewingTz));
+      state.calendars = [...state.calendars, targetCal];
+    } else if (!targetCal || !state.canEdit) {
+      throw new Error('Select a writable Google Calendar first.');
+    }
+
+    imp.statusText = `Importing 0 of ${parsed.events.length}…`;
+    render();
+
+    const { created, failures } = await runWithAuthRetry(state.clientIdInput, () => importEventsBatch(
+      targetCal.id,
+      parsed.events,
+      targetCal.timeZone,
+      (prog) => {
+        imp.progress = prog;
+        imp.statusText = `Importing ${prog.done} of ${prog.total}…`;
+        render();
+      },
+    ));
+
+    // Switch directly to the target calendar and load all imported events
+    await selectGoogleCalendar(targetCal, true);
+
+    const failNote = failures.length ? ` (${failures.length} failed: ${failures[0].title})` : '';
+    imp.resultMsg = {
+      type: failures.length ? 'err' : 'ok',
+      text: `${imp.target === 'new' ? `Created “${targetCal.summary}” and imported` : 'Imported'} ${created} event${created === 1 ? '' : 's'}${failNote}.`,
+    };
+    imp.statusText = 'Done!';
+  } catch (err) {
+    imp.resultMsg = { type: 'err', text: err.message || 'Import failed.' };
+    if (err?.code === 'auth_expired') state.authExpired = true;
+  } finally {
+    imp.busy = false;
+    render();
+  }
+}
+
 function setViewingTz(tz) {
   if (!state.zones[tz]) return;
   const wasToday = state.anchorKey === formatDateKey(new Date(), state.viewingTz);
@@ -719,7 +794,7 @@ document.addEventListener('click', async (e) => {
     const action = actionEl.dataset.action;
 
     // Prevent overlay close if click came from inside modal content
-    if ((action === 'close-modal' || action === 'close-add-zone' || action === 'close-share')
+    if ((action === 'close-modal' || action === 'close-add-zone' || action === 'close-share' || action === 'close-import')
       && actionEl.classList.contains('modal-overlay')
       && e.target.closest('[data-stop-prop="1"]')) {
       return;
@@ -789,6 +864,39 @@ document.addEventListener('click', async (e) => {
 
       case 'export-json':
         exportBackupJson();
+        return;
+
+      case 'open-import':
+        state.importState = {
+          target: 'new',
+          newCalName: 'Travel – Japan & Vancouver',
+          rawJson: '',
+          skipDuplicates: true,
+          busy: false,
+          progress: null,
+          statusText: '',
+          resultMsg: null,
+        };
+        render();
+        return;
+
+      case 'close-import':
+        if (!state.importState?.busy) {
+          state.importState = null;
+          render();
+        }
+        return;
+
+      case 'import-set-target':
+        if (state.importState && !state.importState.busy) {
+          state.importState.target = actionEl.dataset.target;
+          state.importState.resultMsg = null;
+          render();
+        }
+        return;
+
+      case 'run-import':
+        await handleRunImport();
         return;
 
       case 'open-share':
@@ -1079,10 +1187,31 @@ document.addEventListener('input', (e) => {
   }
   if (el.dataset.action === 'client-id-input') {
     state.clientIdInput = el.value;
+    return;
+  }
+  if (el.dataset.action === 'import-cal-name' && state.importState) {
+    state.importState.newCalName = el.value;
+    return;
+  }
+  if (el.dataset.action === 'import-json-text' && state.importState) {
+    state.importState.rawJson = el.value;
   }
 });
 
-document.addEventListener('change', (e) => {
+document.addEventListener('paste', (e) => {
+  const el = e.target;
+  if (el?.dataset?.action === 'import-json-text' && state.importState) {
+    setTimeout(() => {
+      if (state.importState) {
+        state.importState.rawJson = el.value;
+        state.importState.resultMsg = null;
+        render();
+      }
+    }, 0);
+  }
+});
+
+document.addEventListener('change', async (e) => {
   const el = e.target;
   if (el.dataset.formField === 'allDay' && state.eventForm) {
     state.eventForm.allDay = el.checked;
@@ -1097,6 +1226,26 @@ document.addEventListener('change', (e) => {
     if (field === 'endDate') {
       state.eventForm.endDateTouched = true;
     }
+    render();
+  } else if (el.dataset.action === 'import-file' && state.importState) {
+    const file = el.files?.[0];
+    if (!file) return;
+    try {
+      state.importState.rawJson = await file.text();
+      state.importState.resultMsg = null;
+    } catch {
+      state.importState.resultMsg = { type: 'err', text: 'Could not read that file.' };
+    }
+    render();
+  } else if (el.dataset.action === 'import-json-text' && state.importState) {
+    state.importState.rawJson = el.value;
+    state.importState.resultMsg = null;
+    render();
+  } else if (el.dataset.action === 'import-cal-name' && state.importState) {
+    state.importState.newCalName = el.value;
+    render();
+  } else if (el.dataset.action === 'import-skip-dupes' && state.importState) {
+    state.importState.skipDuplicates = el.checked;
     render();
   }
 });
@@ -1120,6 +1269,9 @@ document.addEventListener('keydown', (e) => {
     } else if (state.shareOpen) {
       state.shareOpen = false;
       render();
+    } else if (state.importState && !state.importState.busy) {
+      state.importState = null;
+      render();
     } else if (state.calMenuOpen) {
       state.calMenuOpen = false;
       render();
@@ -1129,7 +1281,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (typing || state.eventForm || state.addZoneOpen || state.shareOpen) return;
+  if (typing || state.eventForm || state.addZoneOpen || state.shareOpen || state.importState) return;
   const k = e.key.toLowerCase();
   if (k === '1') setViewingTz(VANCOUVER_TZ);
   else if (k === '2') setViewingTz(SFO_TZ);
@@ -1158,7 +1310,7 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   if (state.mode !== 'google' || !state.selectedCalendar || state.loading) return;
-  if (state.eventForm || state.shareOpen || state.addZoneOpen) return;
+  if (state.eventForm || state.shareOpen || state.addZoneOpen || state.importState) return;
   if (Date.now() - lastRefreshAt < AUTO_REFRESH_INTERVAL_MS) return;
   if (!isSignedIn()) return; // avoid unsolicited popups on focus; actions still auto-retry on click
   fetchEventsForCurrentWindow(state.selectedCalendar, { silent: true, retryAuth: false });

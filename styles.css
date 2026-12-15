@@ -1610,6 +1610,51 @@ textarea {
   gap: 8px;
 }
 
+.import-mode-tabs {
+  background: var(--mist);
+  border-radius: var(--radius-full);
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+}
+
+.import-mode-tab {
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-full);
+  color: var(--slate);
+  flex: 1 1;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 7px 10px;
+}
+
+.import-mode-tab.active {
+  background: var(--ink);
+  color: #fff;
+}
+
+.file-drop-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.progress-track {
+  background: var(--mist);
+  border-radius: var(--radius-full);
+  height: 8px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.progress-fill {
+  background: var(--ca);
+  height: 100%;
+  transition: width 0.15s ease;
+}
+
 @media (max-width: 640px) {
   .topbar {
     padding: 12px 14px;

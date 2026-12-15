@@ -368,6 +368,144 @@ export async function deleteEvent(calendarId, eventId) {
   });
 }
 
+export async function createCalendar(summary, timeZone = VANCOUVER_TZ) {
+  const created = await gcalFetch('/calendars', {
+    method: 'POST',
+    body: {
+      summary: summary.trim(),
+      timeZone,
+    },
+  });
+  return {
+    id: created.id,
+    summary: created.summary || summary.trim(),
+    description: created.description || '',
+    timeZone: created.timeZone || timeZone,
+    accessRole: 'owner',
+    primary: false,
+    backgroundColor: '#3D7EDB',
+  };
+}
+
+export function parseImportedCalendarJson(rawText, { skipDuplicates = true } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('Invalid JSON — check that you selected or pasted the full export file.');
+  }
+  const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.events) ? parsed.events : null);
+  if (!rawList) {
+    throw new Error('Could not find an "events" array in this JSON file.');
+  }
+
+  const seen = new Set();
+  const events = [];
+  let skippedDuplicates = 0;
+  let fixedCount = 0;
+
+  for (const item of rawList) {
+    if (!item || !item.start) continue;
+    const tz = item.timezone || VANCOUVER_TZ;
+    const startDt = new Date(item.start);
+    if (Number.isNaN(startDt.getTime())) continue;
+    const allDay = Boolean(item.allDay);
+    const title = String(item.title || item.summary || '(Untitled)').trim() || '(Untitled)';
+    const location = String(item.location || '').trim();
+    const memo = String(item.memo ?? item.description ?? '').trim();
+
+    if (skipDuplicates) {
+      const dedupeKey = `${title}|${startDt.toISOString()}|${allDay}|${tz}`;
+      if (seen.has(dedupeKey)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      seen.add(dedupeKey);
+    }
+
+    if (allDay) {
+      const startDate = item.startDate || formatDateKey(startDt, tz);
+      let endDate = item.endDate || (item.end ? formatDateKey(new Date(item.end), tz) : startDate);
+      if (endDate < startDate) {
+        endDate = startDate;
+        fixedCount += 1;
+      }
+      events.push({
+        title,
+        allDay: true,
+        startDate,
+        endDate,
+        start: zonedDateTimeToDate(startDate, '00:00', tz).toISOString(),
+        end: zonedDateTimeToDate(endDate, '23:59', tz).toISOString(),
+        timezone: tz,
+        location,
+        memo,
+      });
+    } else {
+      let endDt = item.end ? new Date(item.end) : null;
+      if (!endDt || Number.isNaN(endDt.getTime()) || endDt.getTime() <= startDt.getTime()) {
+        endDt = new Date(startDt.getTime() + 3600000);
+        fixedCount += 1;
+      }
+      events.push({
+        title,
+        allDay: false,
+        startDate: formatDateKey(startDt, tz),
+        endDate: formatDateKey(endDt, tz),
+        start: startDt.toISOString(),
+        end: endDt.toISOString(),
+        timezone: tz,
+        location,
+        memo,
+      });
+    }
+  }
+
+  return {
+    totalRaw: rawList.length,
+    events,
+    skippedDuplicates,
+    fixedCount,
+  };
+}
+
+export async function importEventsBatch(calendarId, events, calendarTimeZone = VANCOUVER_TZ, onProgress = null) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let created = 0;
+  const failures = [];
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    let ok = false;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await createEvent(calendarId, ev, calendarTimeZone);
+        created += 1;
+        ok = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === 'auth_expired') throw err;
+        if (err?.status === 403 || err?.status === 429 || err?.status >= 500) {
+          await sleep(600 * (attempt + 1));
+          continue;
+        }
+        break;
+      }
+    }
+    if (!ok) {
+      failures.push({ title: ev.title, error: lastErr?.message || 'Failed' });
+    }
+    if (onProgress) {
+      onProgress({ done: i + 1, total: events.length, created, failures: failures.length });
+    }
+    if (i + 1 < events.length) await sleep(80);
+  }
+
+  return { created, failures };
+}
+
 export function buildGoogleCalendarSettingsUrl(calendarId) {
   if (!calendarId) return 'https://calendar.google.com/calendar/u/0/r/settings';
   try {
